@@ -58,6 +58,64 @@ struct Job {
 const _: () = assert!(core::mem::offset_of!(Job, keep_trailing_whitespace) == 0x4f);
 const SEC_SIZE: usize = 0x80;
 const SEC_START: usize = 0x68;
+/// 段落開頭就是 FontFamily：0=Proportional 1=Monospace 2=Name(Arc<str>)，後兩格是 Arc 指標與長度
+type Family = [usize; 3];
+
+/// 遊戲實際用過的 Tahoma 字族（粗體、一般）。只借用看過的，才不會指到不存在的字族讓 egui 出錯。
+static BOLD: Mutex<Option<Family>> = Mutex::new(None);
+static REGULAR: Mutex<Option<Family>> = Mutex::new(None);
+
+unsafe fn family_name<'a>(f: &'a Family) -> &'a [u8] {
+    match f[0] {
+        2 if f[1] != 0 && f[2] < 64 => core::slice::from_raw_parts((f[1] + 16) as *const u8, f[2]),
+        _ => b"",
+    }
+}
+
+unsafe fn arc_inc(f: &Family) {
+    (*(f[1] as *const std::sync::atomic::AtomicUsize)).fetch_add(1, Relaxed);
+}
+
+fn has_cjk(s: &str) -> bool {
+    s.chars().any(|c| matches!(c as u32, 0x2e80..=0x9fff | 0xf900..=0xfaff | 0xff00..=0xffef | 0x20000..=0x3ffff))
+}
+
+/// 只有 Tahoma 字族換成了有中文的字型；其他字族（內建 Noto Serif、Consolas）遇到中文就改用 Tahoma
+unsafe fn fix_families(j: &mut Job) {
+    let Ok(text) = core::str::from_utf8(core::slice::from_raw_parts(j.text_ptr, j.text_len)) else { return };
+    for i in 0..j.sec_len {
+        let sec = j.sec_ptr.add(i * SEC_SIZE);
+        let fam = &mut *(sec as *mut Family);
+        let slot = match family_name(fam) {
+            b"tahoma" => Some(&REGULAR),
+            b"tahoma-bold" => Some(&BOLD),
+            _ => None,
+        };
+        if let Some(slot) = slot {
+            if let Ok(mut g) = slot.lock() {
+                if g.is_none() {
+                    arc_inc(fam); // 我們自己留一份，永遠不釋放
+                    *g = Some(*fam);
+                }
+            }
+            continue;
+        }
+        let [a, b] = *(sec.add(SEC_START) as *const [usize; 2]);
+        if fam[0] > 2 || !text.get(a..b).is_some_and(has_cjk) {
+            continue;
+        }
+        let serif = family_name(fam) != b"consolas" && fam[0] != 1;
+        let get = |m: &Mutex<Option<Family>>| m.lock().ok().and_then(|g| *g);
+        let new = if serif { get(&BOLD).or_else(|| get(&REGULAR)) } else { get(&REGULAR) };
+        let Some(new) = new else { continue };
+        arc_inc(&new);
+        if fam[0] == 2 {
+            // 放掉原本那份；字族名稱遊戲自己還留著，所以不會是最後一份
+            (*(fam[1] as *const std::sync::atomic::AtomicUsize)).fetch_sub(1, std::sync::atomic::Ordering::Release);
+        }
+        *fam = new;
+    }
+}
 
 impl State {
     fn tr(&self, s: &str) -> Option<String> {
@@ -88,7 +146,13 @@ unsafe extern "system" fn on_layout(job: *mut Job, top_level: u8) {
     if top_level != 1 || OFF.load(Relaxed) {
         return; // 內層逐段排版：外層已經換過了
     }
-    let ok = std::panic::catch_unwind(|| translate_job(&mut *job));
+    let ok = std::panic::catch_unwind(|| {
+        let j = &mut *job;
+        translate_job(j);
+        if STATE.get().is_some() && j.text_len != 0 && j.text_len <= 8192 && j.sec_len != 0 && j.sec_len <= 256 {
+            fix_families(j);
+        }
+    });
     if ok.is_err() {
         OFF.store(true, Relaxed);
         log("替換文字時出錯，已自動停用中文化");
@@ -290,9 +354,10 @@ unsafe extern "system" fn create_file(p: *const u16, a: u32, s: u32, sa: *mut c_
                 let x: Vec<u16> = x.encode_utf16().collect();
                 n >= x.len() && name[n - x.len()..].iter().zip(&x).all(|(&a, &b)| (a | 0x20) == (b | 0x20) || (b == 92 && (a == 47 || a == 92)))
             };
-            let to = if ends("\\segoeui.ttf") {
+            // 遊戲的字型表：Tahoma 是主字型，Segoe UI 只在沒有 Tahoma 時頂替，所以要換 Tahoma
+            let to = if ends("\\tahoma.ttf") {
                 Some("NotoSansTC-Regular.ttf")
-            } else if ends("\\segoeuib.ttf") {
+            } else if ends("\\tahomabd.ttf") {
                 Some("NotoSansTC-Bold.ttf")
             } else {
                 None
@@ -301,6 +366,7 @@ unsafe extern "system" fn create_file(p: *const u16, a: u32, s: u32, sa: *mut c_
                 let q: Vec<u16> = st.dir.join(to).as_os_str().to_string_lossy().encode_utf16().chain([0]).collect();
                 let h = CreateFileW(q.as_ptr(), a, s, sa, d, f, t);
                 if h as isize != -1 {
+                    log(&format!("字型已換成 {to}"));
                     return h;
                 }
             }
@@ -451,6 +517,39 @@ mod tests {
             assert_eq!(run("Play", &[4], 0, 0).0, "Play"); // 內層段落
             assert_eq!(run("PlayxxQuit", &[4, 6, 10], 0, 1), ("開始遊戲xx離開".into(), vec![[0, 12], [12, 14], [14, 20]]));
             assert_eq!(run("Play", &[3], 0, 1).0, "Play"); // 段落沒涵蓋整串 → 不動
+        }
+    }
+
+    #[test]
+    fn families() {
+        unsafe {
+            let arc = |n: &str| -> Family {
+                let p = HeapAlloc(GetProcessHeap(), 0, 16 + n.len());
+                *(p as *mut [usize; 2]) = [5, 1];
+                core::ptr::copy_nonoverlapping(n.as_ptr(), p.add(16), n.len());
+                [2, p as usize, n.len()]
+            };
+            let count = |f: &Family| *(f[1] as *const usize);
+            let (tahoma, serif) = (arc("tahoma"), arc("noto-serif"));
+            let go = |fam: Family, text: &str| -> Family {
+                let mut sec = [0usize; SEC_SIZE / 8];
+                sec[..3].copy_from_slice(&fam);
+                sec[SEC_START / 8] = 0;
+                sec[SEC_START / 8 + 1] = text.len();
+                let mut j = Job { text_cap: 0, text_ptr: text.as_ptr() as _, text_len: text.len(), _sec_cap: 0,
+                    sec_ptr: sec.as_mut_ptr() as _, sec_len: 1, _wrap: [0; 0x1c], _opts: [0; 3], keep_trailing_whitespace: 0 };
+                fix_families(&mut j);
+                [sec[0], sec[1], sec[2]]
+            };
+            assert_eq!(go(serif, "鴿子"), serif); // 還沒看過 tahoma → 不動
+            assert_eq!(go(tahoma, "Play"), tahoma);
+            assert_eq!(count(&tahoma), 6); // 自己留一份
+            assert_eq!(go(serif, "鴿子"), tahoma);
+            assert_eq!((count(&tahoma), count(&serif)), (7, 4));
+            assert_eq!(go(serif, "Pigeon"), serif); // 英文不動
+            assert_eq!(go([0, 0, 0], "鴿子"), tahoma); // Proportional
+            assert_eq!(go(tahoma, "鴿子"), tahoma);
+            assert_eq!(count(&tahoma), 8);
         }
     }
 }

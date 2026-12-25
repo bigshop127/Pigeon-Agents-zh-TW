@@ -182,6 +182,29 @@ mod tests {
         assert_eq!(bad.len(), 2, "{bad:?}");
         d
     }
+    /// 真正的字典＋實機收集到的句子（先跑 python i18n/build.py）
+    #[test]
+    fn shipped_dictionary() {
+        let (d, bad) = Dict::parse(&std::fs::read_to_string("dist/zh-TW.tsv").unwrap());
+        assert!(bad.is_empty(), "{bad:?}");
+        for (en, zh) in [
+            ("round 7 of 25 · join in", "第 7／25 回合 · 加入"),
+            ("round 44 · join in", "第 44 回合 · 加入"),
+            ("round 2 of 25 · watch · 1 watching", "第 2／25 回合 · 觀戰 · 1 人觀戰"),
+            ("waiting · join", "等待中 · 加入"),
+            ("match on · join in", "對戰中 · 加入"),
+            ("Random roof (medium)", "隨機屋頂（中）"),
+            ("23 December", "12 月 23 日"),
+            ("Unseen", "未暴露"),
+            ("Weapons", "武器"),
+            ("Watch the reveal", "觀看拔槍現身"),
+        ] {
+            assert_eq!(d.translate(en).as_deref(), Some(zh), "{en}");
+        }
+        for name in ["Parker", "Join dis bish", "bingle bop", "nikenikenike~", "Pigeon Engine 1.015"] {
+            assert_eq!(d.translate(name), None, "{name}");
+        }
+    }
     #[test]
     fn exact_case_and_space() {
         let d = d();
