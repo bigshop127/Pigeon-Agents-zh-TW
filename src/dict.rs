@@ -196,6 +196,9 @@ mod tests {
             ("Random roof (medium)", "隨機屋頂（中）"),
             ("23 December", "12 月 23 日"),
             ("Unseen", "未暴露"),
+            ("25 Dec 14:41", "12 月 25 日 14:41"),
+            ("Hot bar 3", "快捷欄 3"),
+            ("Left Mouse", "滑鼠左鍵"),
             ("Weapons", "武器"),
             ("Watch the reveal", "觀看拔槍現身"),
         ] {
