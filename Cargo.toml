@@ -1,0 +1,18 @@
+[package]
+name = "pigeon-zh"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[lib]
+name = "version"
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[profile.release]
+opt-level = 2
+lto = true
+codegen-units = 1
+strip = true
+# 掛接函式絕不能把 panic 丟進遊戲，要能 catch_unwind
+panic = "unwind"
